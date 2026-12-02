@@ -37,6 +37,7 @@ import pakistancode_web
 from case_context import build_case_context, build_precedent_context
 from law_index_store import build_law_store
 from case_index_store import build_case_store
+import qdrant_retriever
 from context_budget import (
     CASE_CONTEXT_TOKEN_BUDGET,
     EARLY_MEMORY_TOKEN_BUDGET,
@@ -72,8 +73,8 @@ from session_manager import session_manager
 load_dotenv(".env")
 
 BASE_DIR = Path(__file__).resolve().parent
-CASES_INDEX_PATH = os.getenv("CASES_INDEX_PATH", str(BASE_DIR / "faiss_case_retrieval"))
-LAW_INDEX_PATH = os.getenv("LAW_INDEX_PATH", str(BASE_DIR / "faiss_index_law"))
+CASES_INDEX_PATH = os.getenv("CASES_INDEX_PATH", str(BASE_DIR / "qdrant_legal_db"))
+LAW_INDEX_PATH = os.getenv("LAW_INDEX_PATH", str(BASE_DIR / "qdrant_statutes_db"))
 JUDGMENTS_INDEX_PATH = os.getenv("JUDGMENTS_INDEX_PATH", str(BASE_DIR / "judgments_faiss_index"))
 
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
@@ -103,8 +104,9 @@ def provider_model(provider: str) -> str:
 def provider_label(provider: str) -> str:
     return "Groq" if provider == PROVIDER_GROQ else "Ollama"
 
-# The two retrievers share one Qwen3-Embedding-0.6B model; both indexes are
-# 1024-dim unit vectors (squared L2; cosine = 1 - d/2), so scores stay comparable.
+# Both retrievers use the hosted kanon-2 embedder (Isaacus) over Qdrant. Statutes are
+# 1792-dim dense + lexical BM25; cases are 1024-dim dense + BM25-sparse. Distances are
+# unified as squared-L2 (d = 2*(1-cos)), so cross-source scores stay comparable.
 KIND_LAW = "law"
 KIND_CASES = "cases"
 RETRIEVER_KINDS = (KIND_LAW, KIND_CASES)
@@ -231,14 +233,15 @@ def get_store(kind: str) -> Optional[Any]:
 
         path = available[0]
         try:
-            print(f"Loading {kind} FAISS index from '{path}'...", flush=True)
-            store = build_law_store(path) if kind == KIND_LAW else build_case_store(path)
+            print(f"Loading {kind} Qdrant store from '{path}'...", flush=True)
+            store = qdrant_retriever.StatuteStore() if kind == KIND_LAW else qdrant_retriever.CaseStore()
             _stores[kind] = store
+            vectors = int(getattr(store, "ntotal", 0) or 0)
             status.update(
-                {"state": "ready", "path": path, "vectors": int(store.index.ntotal), "error": None}
+                {"state": "ready", "path": path, "vectors": vectors, "error": None}
             )
             print(
-                f"{kind.title()} FAISS index ready ({store.index.ntotal:,} vectors).",
+                f"{kind.title()} Qdrant store ready ({vectors:,} vectors).",
                 flush=True,
             )
             return store
@@ -664,7 +667,7 @@ def _citation_boost(
     """
     numbers = _section_numbers(query)
     store = get_store(kind)
-    if not numbers or store is None:
+    if not numbers or store is None or getattr(store, "_qdrant_native", False):
         return hits
     try:
         import numpy as np
@@ -773,6 +776,19 @@ def _prewarm() -> None:
         store = get_store(kind)
         if store is None:
             continue
+        if getattr(store, "_qdrant_native", False):
+            try:
+                if kind == KIND_LAW:
+                    store._load()
+                else:
+                    store.build_offsets()
+                # Force the Qdrant segment load + an embed round-trip now so the
+                # first user query never pays the multi-minute cold open of the
+                # 107k collection under the single (GIL-bound) uvicorn worker.
+                store.similarity_search_with_score("theft punishment", 1)
+            except Exception as exc:
+                print(f"Prewarm {kind} failed: {exc}", flush=True)
+            continue
         try:
             hybrid_retrieval._get_entry(kind, store)
         except Exception:
@@ -797,9 +813,12 @@ def _search_store(
     if store is None or not query.strip() or top_k <= 0:
         return []
     try:
-        pairs = hybrid_retrieval.hybrid_search(kind, store, query, top_k)
-        if pairs is None:
-            pairs = store.similarity_search_with_score(query, k=top_k)
+        if getattr(store, "_qdrant_native", False):
+            pairs = store.similarity_search_with_score(query, top_k)
+        else:
+            pairs = hybrid_retrieval.hybrid_search(kind, store, query, top_k)
+            if pairs is None:
+                pairs = store.similarity_search_with_score(query, k=top_k)
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         _store_status[kind]["last_query_error"] = message
@@ -816,10 +835,11 @@ def retrieve_dual_documents(
     query: str,
     top_k_law: int = TOP_K_LAW,
     top_k_cases: int = TOP_K_CASES,
+    include_cases: bool = True,
 ) -> Dict[str, Any]:
     """Query both indexes for the same question and return them separately."""
     law_hits = _citation_boost(KIND_LAW, query, _search_store(KIND_LAW, query, top_k_law))
-    cases_hits = _search_store(KIND_CASES, query, top_k_cases)
+    cases_hits = _search_store(KIND_CASES, query, top_k_cases) if include_cases else []
     return {
         "law": law_hits,
         "cases": cases_hits,
@@ -915,6 +935,25 @@ def _is_citation_lookup(text: str) -> bool:
         match.group(0).lower() for match in _FACET_SIGNAL_RE.finditer(text or "")
     }
     return len(signals) <= 1
+
+
+_CASE_SIGNAL_RE = re.compile(
+    r"\b(case law|caselaw|precedent\w*|similar cases?|landmark|judgment\w*|"
+    r"judgements?|judgments?|verdict\w*|court (?:held|ruled|observed)|held in|"
+    r"relevant cases?|illustrative cases?|reported|pld|scmr|clc|ylr|plr|pict|"
+    r"fnj|dmt|shc|bhc)\b",
+    re.IGNORECASE,
+)
+
+
+def _skip_cases(query: str, question: str = "") -> bool:
+    """True when a narrow statutory-citation lookup gains nothing from the 107k
+    case-law scan, so the agent can answer from statutes alone and stay fast.
+    Any explicit case/precedent wording keeps the case channel switched on."""
+    text = f"{query} {question}"
+    if _CASE_SIGNAL_RE.search(text):
+        return False
+    return _is_citation_lookup(query) or _is_citation_lookup(question)
 
 
 def _is_multi_part(text: str) -> bool:
@@ -1302,16 +1341,20 @@ def _retry_queries(
 def retrieve_multi_part(
     facets: List[Dict[str, str]],
     base_query: str,
+    include_cases: bool = True,
 ) -> Dict[str, Any]:
     """Search both indexes for the whole question and for each part, then re-try gaps."""
     subject_terms = _subject_terms(base_query, *(facet["query"] for facet in facets))
     law_pool = _citation_boost(
         KIND_LAW, base_query, _search_store(KIND_LAW, base_query, TOP_K_LAW)
     )
-    cases_pool = _search_store(KIND_CASES, base_query, MAX_EVIDENCE_CASES_MULTI)
+    cases_pool: List[Dict[str, Any]] = (
+        _search_store(KIND_CASES, base_query, MAX_EVIDENCE_CASES_MULTI) if include_cases else []
+    )
     for index, facet in enumerate(facets):
         law_pool += _search_store(KIND_LAW, facet["query"], FACET_TOP_K_LAW, facet=index)
-        cases_pool += _search_store(KIND_CASES, facet["query"], FACET_TOP_K_CASES, facet=index)
+        if include_cases:
+            cases_pool += _search_store(KIND_CASES, facet["query"], FACET_TOP_K_CASES, facet=index)
 
     ordered_law, ordered_cases, evidence, coverage = _assemble_evidence(
         law_pool, cases_pool, facets, subject_terms, RELEVANCE_SCORE_FLOOR
@@ -1328,9 +1371,10 @@ def retrieve_multi_part(
         retried.append(facet["part"])
         for retry_query in _retry_queries(facet, ordered_law, subject_terms):
             law_pool += _search_store(KIND_LAW, retry_query, FACET_TOP_K_LAW + 1, facet=index)
-            cases_pool += _search_store(
-                KIND_CASES, retry_query, FACET_TOP_K_CASES + 1, facet=index
-            )
+            if include_cases:
+                cases_pool += _search_store(
+                    KIND_CASES, retry_query, FACET_TOP_K_CASES + 1, facet=index
+                )
     if gaps:
         ordered_law, ordered_cases, evidence, coverage = _assemble_evidence(
             law_pool, cases_pool, facets, subject_terms
@@ -1880,6 +1924,9 @@ def ask_legal_agent(
             include_excerpts=False,
         )
         search_query = resolve_question(question, history, resolve_context, provider=provider)
+        # A bare statutory-citation lookup is answered from statutes; skip the slow
+        # 107k case-law scan unless the question (or its resolved form) asks for cases.
+        include_cases = not _skip_cases(search_query, question)
 
         facets: List[Dict[str, str]] = []
         decompose_method = "single"
@@ -1895,13 +1942,13 @@ def ask_legal_agent(
             )
 
         if facets:
-            retrieval = retrieve_multi_part(facets, search_query)
+            retrieval = retrieve_multi_part(facets, search_query, include_cases=include_cases)
             evidence = retrieval["evidence"]
             coverage = retrieval["coverage"]
             retried_parts = retrieval["retried_parts"]
             parts_checklist = build_parts_checklist(facets, coverage)
         else:
-            retrieval = retrieve_dual_documents(search_query)
+            retrieval = retrieve_dual_documents(search_query, include_cases=include_cases)
             evidence = select_evidence(retrieval["law"], retrieval["cases"])
 
         # Web fallback: only when the local indexes leave the question (or a part

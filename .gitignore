@@ -8,3 +8,9 @@ faiss_case_retrieval/
 *.log
 web_cache/
 bm25_cache/
+qdrant_statutes_db/
+qdrant_legal_db/
+Processed_Statutes/
+evaluations/
+case_level_chunks.jsonl
+case_level_embeddings.jsonl
