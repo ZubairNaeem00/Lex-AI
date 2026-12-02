@@ -50,10 +50,9 @@ RRF_K = int(os.getenv("QDRANT_RRF_K", "60"))
 SEMANTIC_WEIGHT = float(os.getenv("QDRANT_SEMANTIC_WEIGHT", "0.6"))
 KEYWORD_WEIGHT = float(os.getenv("QDRANT_KEYWORD_WEIGHT", "0.4"))
 CANDIDATE_FLOOR = 30
-# The fastembed sparse leg doubles the per-query scans over the 107k collection and
-# pulls a model download on cold start, so the case channel is dense-only by default
-# for latency. Re-enable with CASES_USE_SPARSE=1 when benchmarking case hybrid recall.
-CASES_USE_SPARSE = os.getenv("CASES_USE_SPARSE", "0") == "1"
+# Precedent retrieval uses both named vectors by default. Set CASES_USE_SPARSE=0
+# only when the sparse model is unavailable in a constrained local deployment.
+CASES_USE_SPARSE = os.getenv("CASES_USE_SPARSE", "1") == "1"
 CASES_CANDIDATE_MULT = int(os.getenv("CASES_CANDIDATE_MULT", "2"))
 CASES_CANDIDATE_FLOOR = int(os.getenv("CASES_CANDIDATE_FLOOR", "20"))
 

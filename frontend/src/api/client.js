@@ -299,6 +299,59 @@ export function sendChat(caseId, message, provider) {
   return request('/api/chat', { method: 'POST', body: JSON.stringify(body) });
 }
 
+/** Stream chat progress and answer text from the SSE endpoint. */
+export async function sendChatStream(caseId, message, provider, onEvent = () => {}) {
+  const body = { case_id: caseId, message };
+  if (provider) body.provider = provider;
+  const token = getToken();
+  const response = await fetch('/api/chat/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    let payload = null;
+    try { payload = await response.json(); } catch (e) { /* use status below */ }
+    if (response.status === 401 && token) {
+      clearSession();
+      if (window.location.pathname !== '/login') window.location.assign('/login');
+    }
+    throw new Error(describeError(payload, response.status));
+  }
+  if (!response.body) throw new Error('Streaming is not supported by this browser.');
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const dispatch = (frame) => {
+    const lines = frame.split(/\r?\n/);
+    let event = 'message';
+    const data = [];
+    lines.forEach((line) => {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    });
+    if (!data.length) return;
+    try { onEvent({ event, ...JSON.parse(data.join('\n')) }); } catch (e) { /* ignore malformed frame */ }
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    let boundary;
+    while ((boundary = buffer.search(/\r?\n\r?\n/)) >= 0) {
+      const frame = buffer.slice(0, boundary);
+      const separator = buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];
+      buffer = buffer.slice(boundary + separator.length);
+      dispatch(frame);
+    }
+    if (done) break;
+  }
+}
+
 /* ── Similar cases (FAISS only, no LLM) ────────────────────────────────── */
 
 export function retrieveCases(query, k = 5) {

@@ -15,7 +15,9 @@ from __future__ import annotations
 import copy
 import json
 import os
+import queue
 import re
+import threading
 import tempfile
 import traceback
 from pathlib import Path
@@ -27,7 +29,7 @@ load_dotenv(".env")
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -678,7 +680,75 @@ def chat(payload: ChatRequest, user: Optional[AuthenticatedUser] = Depends(get_o
         persistence.sync_session(session)
 
 
-def _run_chat_step(session: CaseSession, message: str, provider: Optional[str] = None) -> dict:
+@app.post("/api/chat/stream")
+def chat_stream(payload: ChatRequest, user: Optional[AuthenticatedUser] = Depends(get_optional_user)):
+    """SSE variant of chat; ordinary chat clients keep using /api/chat."""
+    session = _runtime_session(payload.case_id, user)
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(400, "Please enter a message.")
+    if payload.provider is not None and payload.provider.strip().lower() not in LEGAL_PROVIDERS:
+        raise HTTPException(422, f"Unknown provider. Choose one of: {', '.join(LEGAL_PROVIDERS)}.")
+
+    events: "queue.Queue[dict]" = queue.Queue()
+    def work() -> None:
+        try:
+            with session.lock:
+                session.title_from_message(message)
+                result = _run_chat_step(
+                    session, message, payload.provider, progress_callback=events.put,
+                    token_callback=lambda token: events.put({"event": "token", "text": token}),
+                )
+            events.put({"event": "result", "data": result})
+        except Exception as exc:
+            events.put({"event": "error", "message": str(exc) or "The request failed."})
+        finally:
+            try:
+                persistence.sync_session(session)
+            finally:
+                events.put({"event": "_finished"})
+
+    def stream():
+        def emit(event: str, data: dict) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+        events.put({"event": "status", "status": "thinking", "message": "Reviewing your question"})
+        threading.Thread(target=work, daemon=True).start()
+        final_result = None
+        streamed_text = ""
+        while True:
+            item = events.get()
+            event = item.pop("event", "message")
+            if event == "_finished":
+                break
+            if event == "result":
+                final_result = item.get("data") or {}
+                answer = str(final_result.get("answer") or "")
+                if answer and answer != streamed_text:
+                    if answer.startswith(streamed_text):
+                        remainder = answer[len(streamed_text):]
+                        for start in range(0, len(remainder), 48):
+                            yield emit("token", {"text": remainder[start:start + 48]})
+                    else:
+                        yield emit("replace", {"text": answer})
+                else:
+                    yield emit("result", {"data": final_result})
+                continue
+            if event == "token":
+                streamed_text += str(item.get("text") or "")
+            yield emit(event, item)
+        yield emit("done", {"ok": final_result is not None})
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _run_chat_step(session: CaseSession, message: str, provider: Optional[str] = None,
+                   progress_callback: Optional[Any] = None,
+                   token_callback: Optional[Any] = None) -> dict:
     try:
         active = session.get_active_generation()
         if active and active.get("status") == "collecting":
@@ -730,7 +800,9 @@ def _run_chat_step(session: CaseSession, message: str, provider: Optional[str] =
                 return _run_answer_then_cases(session, message, tool, provider)
             return _run_case_search(session, message, tool)
 
-        result = ask_legal_agent(message, session.session_id, provider=provider)
+        result = ask_legal_agent(message, session.session_id, provider=provider,
+                                 progress_callback=progress_callback,
+                                 token_callback=token_callback)
         return {"kind": "legal", "case_id": session.session_id, **result}
     except HTTPException:
         raise

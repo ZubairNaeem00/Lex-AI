@@ -17,6 +17,8 @@ import json
 import os
 import re
 import threading
+import unicodedata
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -318,7 +320,23 @@ def _log_ollama_usage(label: str, response: Any) -> Dict[str, int]:
     return usage
 
 
-def _invoke_ollama(payload: Any, *, label: str, max_tokens: int) -> Any:
+def _invoke_ollama(payload: Any, *, label: str, max_tokens: int,
+                   token_callback: Optional[Any] = None) -> Any:
+    if token_callback:
+        pieces: List[str] = []
+        for chunk in ollama_chat(
+            model=OLLAMA_MODEL,
+            messages=_ollama_messages(payload),
+            think=False,
+            stream=True,
+            options={"temperature": 0, "num_predict": max_tokens},
+        ):
+            message = getattr(chunk, "message", None)
+            text = str(getattr(message, "content", "") or "")
+            if text:
+                pieces.append(text)
+                token_callback(text)
+        return SimpleNamespace(message=SimpleNamespace(content="".join(pieces)))
     response = ollama_chat(
         model=OLLAMA_MODEL,
         messages=_ollama_messages(payload),
@@ -329,16 +347,28 @@ def _invoke_ollama(payload: Any, *, label: str, max_tokens: int) -> Any:
     return response
 
 
-def _invoke_groq(payload: Any, *, label: str, max_tokens: int) -> Any:
+def _invoke_groq(payload: Any, *, label: str, max_tokens: int,
+                 token_callback: Optional[Any] = None) -> Any:
     """Same prompts and budgets as Ollama, served by the shared Groq client."""
     llm = get_groq_llm(temperature=0.0, max_tokens=max_tokens)
+    if token_callback:
+        pieces: List[str] = []
+        for chunk in llm.stream(payload):
+            text = chunk.content if isinstance(chunk.content, str) else ""
+            if text:
+                pieces.append(text)
+                token_callback(text)
+        return SimpleNamespace(content="".join(pieces), usage_metadata={})
     return invoke_llm(llm, payload, label=label)
 
 
-def _invoke_model(payload: Any, *, label: str, max_tokens: int, provider: str) -> Any:
+def _invoke_model(payload: Any, *, label: str, max_tokens: int, provider: str,
+                  token_callback: Optional[Any] = None) -> Any:
     if provider == PROVIDER_GROQ:
-        return _invoke_groq(payload, label=label, max_tokens=max_tokens)
-    return _invoke_ollama(payload, label=label, max_tokens=max_tokens)
+        return _invoke_groq(payload, label=label, max_tokens=max_tokens,
+                            token_callback=token_callback)
+    return _invoke_ollama(payload, label=label, max_tokens=max_tokens,
+                          token_callback=token_callback)
 
 
 def _model_content(response: Any, provider: str) -> str:
@@ -838,13 +868,56 @@ def retrieve_dual_documents(
     include_cases: bool = True,
 ) -> Dict[str, Any]:
     """Query both indexes for the same question and return them separately."""
-    law_hits = _citation_boost(KIND_LAW, query, _search_store(KIND_LAW, query, top_k_law))
-    cases_hits = _search_store(KIND_CASES, query, top_k_cases) if include_cases else []
+    law_hits = search_statutes(query, top_k_law)
+    cases_hits = search_precedents(query, top_k_cases) if include_cases else []
     return {
         "law": law_hits,
         "cases": cases_hits,
         "status": retrieval_status(),
     }
+
+
+def _document_identity(doc: Any, kind: str) -> str:
+    meta = getattr(doc, "metadata", {}) or {}
+    if kind == KIND_LAW:
+        return f"law:{meta.get('chunk_id') or meta.get('act_id')}:{meta.get('section_number') or meta.get('section')}"
+    return f"case:{meta.get('judgment_id') or meta.get('case_id') or meta.get('citation')}"
+
+
+def search_statutes(query: str, top_k: int = 4) -> List[Dict[str, Any]]:
+    """Hybrid statute retrieval tool; top_k is bounded and Act/section duplicates collapse."""
+    limit = max(1, min(8, int(top_k)))
+    hits = _citation_boost(KIND_LAW, query, _search_store(KIND_LAW, query, limit * 3))
+    seen: set = set()
+    out: List[Dict[str, Any]] = []
+    for hit in hits:
+        meta = hit["doc"].metadata or {}
+        act = unicodedata.normalize("NFKC", _law_document_title(meta)).casefold()
+        act = re.sub(r"[^\w]+", " ", act).strip()
+        section = unicodedata.normalize("NFKC", str(meta.get("section_number") or meta.get("section") or "")).casefold()
+        key = (act, re.sub(r"\s+", " ", section).strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_precedents(query: str, top_k: int = 4) -> List[Dict[str, Any]]:
+    """Hybrid dense+sparse precedent retrieval tool, deduplicated by judgment id."""
+    limit = max(1, min(8, int(top_k)))
+    hits = _search_store(KIND_CASES, query, limit)
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for hit in hits:
+        identity = _document_identity(hit["doc"], KIND_CASES)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        out.append(hit)
+    return out
 
 
 def retrieve_documents(query: str, top_k: int = TOP_K) -> Tuple[List[Any], List[float]]:
@@ -1789,6 +1862,7 @@ def generate_legal_answer(
     retrieval_note: str = "",
     parts_checklist: str = "",
     provider: str = DEFAULT_LLM_PROVIDER,
+    token_callback: Optional[Any] = None,
 ) -> str:
     """Generate a grounded answer, retrying with tighter context on token errors."""
     last_error: Optional[BaseException] = None
@@ -1813,6 +1887,7 @@ def generate_legal_answer(
                 label="legal answer",
                 max_tokens=MAX_OUTPUT_TOKENS,
                 provider=provider,
+                token_callback=token_callback if attempt == 0 else None,
             )
             usage = _model_usage(response, provider)
             content = _model_content(response, provider).strip()
@@ -1881,6 +1956,8 @@ def ask_legal_agent(
     session_id: str = "default",
     force_generation: bool = False,
     provider: Optional[str] = None,
+    progress_callback: Optional[Any] = None,
+    token_callback: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run retrieval and grounded legal reasoning.
 
@@ -1890,6 +1967,12 @@ def ask_legal_agent(
     citations are shared, and the document agents always stay on Groq.
     """
     provider = normalize_provider(provider)
+    def progress(event: str, **payload: Any) -> None:
+        if progress_callback:
+            try:
+                progress_callback({"event": event, **payload})
+            except Exception:
+                pass
     if not question or not question.strip():
         return {
             "answer": "Please enter a legal query or document drafting instruction.",
@@ -1924,6 +2007,7 @@ def ask_legal_agent(
             include_excerpts=False,
         )
         search_query = resolve_question(question, history, resolve_context, provider=provider)
+        progress("status", status="thinking", message="Breaking down the legal question")
         # A bare statutory-citation lookup is answered from statutes; skip the slow
         # 107k case-law scan unless the question (or its resolved form) asks for cases.
         include_cases = not _skip_cases(search_query, question)
@@ -1942,14 +2026,54 @@ def ask_legal_agent(
             )
 
         if facets:
+            for facet in facets:
+                progress("status", status="searching", query=facet.get("query", search_query))
             retrieval = retrieve_multi_part(facets, search_query, include_cases=include_cases)
             evidence = retrieval["evidence"]
             coverage = retrieval["coverage"]
             retried_parts = retrieval["retried_parts"]
             parts_checklist = build_parts_checklist(facets, coverage)
         else:
+            progress("status", status="searching", query=search_query)
             retrieval = retrieve_dual_documents(search_query, include_cases=include_cases)
             evidence = select_evidence(retrieval["law"], retrieval["cases"])
+        progress("found", hop=1,
+                 sections=[str((item["doc"].metadata or {}).get("section_number") or "") for item in evidence if item["kind"] == KIND_LAW],
+                 citations=[str((item["doc"].metadata or {}).get("citation") or "") for item in evidence if item["kind"] == KIND_CASES])
+
+        # Bounded citation-following hops: verify statutory provisions explicitly
+        # referenced by retrieved authorities, without repeating any chunk/case.
+        seen_ids = {_document_identity(item["doc"], item["kind"]) for item in evidence}
+        for hop in range(1, 3):
+            citation_queries: List[str] = []
+            for item in evidence:
+                body = str(item.get("content") or getattr(item["doc"], "page_content", ""))
+                for match in re.finditer(r"\b(?:section|sec\.?|s\.)\s*([0-9]{1,4}[A-Za-z]?)\b", body, re.I):
+                    number = match.group(1)
+                    candidate = f"section {number} {search_query}"
+                    if candidate.casefold() not in {q.casefold() for q in citation_queries} and not re.search(rf"\b{re.escape(number)}\b", search_query):
+                        citation_queries.append(candidate)
+                    if len(citation_queries) >= 2:
+                        break
+                if len(citation_queries) >= 2:
+                    break
+            if not citation_queries:
+                break
+            progress("status", status="reasoning", hop=hop + 1, max_steps=3)
+            additions: List[Dict[str, Any]] = []
+            for follow_query in citation_queries:
+                progress("status", status="searching", query=follow_query, hop=hop + 1)
+                additions.extend(search_statutes(follow_query, 3))
+            fresh = [hit for hit in additions if _document_identity(hit["doc"], hit["kind"]) not in seen_ids]
+            if not fresh:
+                break
+            for hit in fresh:
+                seen_ids.add(_document_identity(hit["doc"], hit["kind"]))
+            evidence = select_evidence(
+                [item for item in evidence if item["kind"] == KIND_LAW] + [item for item in fresh if item["kind"] == KIND_LAW],
+                [item for item in evidence if item["kind"] == KIND_CASES] + [item for item in fresh if item["kind"] == KIND_CASES],
+            )
+            progress("found", hop=hop + 1, sections=[str((hit["doc"].metadata or {}).get("section_number") or "") for hit in fresh if hit["kind"] == KIND_LAW], citations=[str((hit["doc"].metadata or {}).get("citation") or "") for hit in fresh if hit["kind"] == KIND_CASES])
 
         # Web fallback: only when the local indexes leave the question (or a part
         # of it) without authority. Web passages join the same evidence list, so
@@ -1993,6 +2117,7 @@ def ask_legal_agent(
                     parts_checklist = build_parts_checklist(facets, coverage)
 
         retrieved_context = format_evidence(evidence)
+        progress("status", status="generating")
         retriever_status = retrieval["status"]
         retrieval_note = retrieval_unavailable_notice(retriever_status)
 
@@ -2006,6 +2131,7 @@ def ask_legal_agent(
             retrieval_note=retrieval_note,
             parts_checklist=parts_checklist,
             provider=provider,
+            token_callback=token_callback,
         )
 
         sources = evidence_labels(evidence)
