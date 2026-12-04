@@ -692,19 +692,30 @@ def chat_stream(payload: ChatRequest, user: Optional[AuthenticatedUser] = Depend
 
     events: "queue.Queue[dict]" = queue.Queue()
     def work() -> None:
+        acquired = False
         try:
-            with session.lock:
-                session.title_from_message(message)
-                result = _run_chat_step(
-                    session, message, payload.provider, progress_callback=events.put,
-                    token_callback=lambda token: events.put({"event": "token", "text": token}),
-                )
+            events.put({"event": "status", "status": "thinking", "message": "Preparing your case context"})
+            acquired = session.lock.acquire(timeout=8)
+            if not acquired:
+                events.put({
+                    "event": "error",
+                    "message": "This case is still processing another request. Please wait a few seconds and retry.",
+                })
+                return
+            session.title_from_message(message)
+            result = _run_chat_step(
+                session, message, payload.provider, progress_callback=events.put,
+                token_callback=lambda token: events.put({"event": "token", "text": token}),
+            )
             events.put({"event": "result", "data": result})
         except Exception as exc:
             events.put({"event": "error", "message": str(exc) or "The request failed."})
         finally:
+            if acquired:
+                session.lock.release()
             try:
-                persistence.sync_session(session)
+                if acquired:
+                    persistence.sync_session(session)
             finally:
                 events.put({"event": "_finished"})
 
@@ -717,7 +728,11 @@ def chat_stream(payload: ChatRequest, user: Optional[AuthenticatedUser] = Depend
         final_result = None
         streamed_text = ""
         while True:
-            item = events.get()
+            try:
+                item = events.get(timeout=12)
+            except queue.Empty:
+                yield emit("heartbeat", {"message": "Still working; waiting for the current research step to return."})
+                continue
             event = item.pop("event", "message")
             if event == "_finished":
                 break

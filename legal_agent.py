@@ -1552,9 +1552,24 @@ def _needs_rewrite(question: str, history: List[Any], document_context: str) -> 
     text = (question or "").strip()
     if not text:
         return False
-    if _FOLLOWUP_RE.search(text):
+    # Only use an LLM rewrite when a short question or leading reference depends
+    # on prior turns. Pronouns inside a complete, self-contained scenario (e.g.
+    # "my client ... help her obtain khula") should not add a slow model round-trip.
+    if re.match(
+        r"^\s*(and|also|what about|how about|then|it|its|this|that|these|those|"
+        r"they|them|their|he|him|his|she|her)\b",
+        text,
+        re.IGNORECASE,
+    ):
         return True
-    if re.match(r"^\s*(and|also|what about|how about|then)\b", text, re.IGNORECASE):
+    if re.match(
+        r"^\s*(?:(?:what|how|does|do|is|are|can|would)\s+){0,2}"
+        r"(?:it|its|this|that|these|those|they|them|their|he|him|his|she|her)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    if len(text.split()) <= 8 and _FOLLOWUP_RE.search(text):
         return True
     if len(text.split()) <= 5:
         return True
@@ -1991,6 +2006,8 @@ def ask_legal_agent(
     with session.lock:
         history = list(session.history)
 
+        progress("status", status="thinking", message="Reviewing this case and recent chat")
+
         case_context_text = build_case_context(
             session,
             question,
@@ -2006,8 +2023,17 @@ def ask_legal_agent(
             max_tokens=320,
             include_excerpts=False,
         )
+        needs_rewrite = _needs_rewrite(question, history, resolve_context)
+        progress(
+            "status",
+            status="thinking",
+            message=(
+                "Linking this follow-up to earlier messages"
+                if needs_rewrite
+                else "Understanding your question and case context"
+            ),
+        )
         search_query = resolve_question(question, history, resolve_context, provider=provider)
-        progress("status", status="thinking", message="Breaking down the legal question")
         # A bare statutory-citation lookup is answered from statutes; skip the slow
         # 107k case-law scan unless the question (or its resolved form) asks for cases.
         include_cases = not _skip_cases(search_query, question)
@@ -2021,6 +2047,7 @@ def ask_legal_agent(
         if (
             _is_multi_part(search_query) or _is_multi_part(question)
         ) and not _is_citation_lookup(search_query) and not _is_citation_lookup(question):
+            progress("status", status="reasoning", message="Breaking the question into focused legal issues", hop=1, max_steps=3)
             facets, decompose_method = decompose_question(
                 question, search_query, history, resolve_context, provider=provider
             )

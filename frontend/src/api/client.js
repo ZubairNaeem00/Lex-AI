@@ -323,6 +323,11 @@ export async function sendChatStream(caseId, message, provider, onEvent = () => 
     throw new Error(describeError(payload, response.status));
   }
   if (!response.body) throw new Error('Streaming is not supported by this browser.');
+  onEvent({
+    event: 'status',
+    status: 'thinking',
+    message: 'Connected to the chat server; preparing your case context',
+  });
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
