@@ -1,7 +1,7 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
-  Scale, Sparkles, FileText, LayoutTemplate, MessageSquare, BarChart3,
+  Scale, Sparkles, FileText, LayoutTemplate, MessageSquare, BarChart3, BookOpen,
   Pencil, MoreVertical, Pin, Trash2, LogOut, Bookmark,
 } from 'lucide-react';
 import {
@@ -27,6 +27,7 @@ const MenuItem = ({ icon: RowIcon, label, onClick, danger }) => (
 
 const WORKSPACE_NAV = [
   { label: 'Assistant', icon: MessageSquare, to: '/chat' },
+  { label: 'Case Library', icon: BookOpen, to: '/case-library' },
   { label: 'Reports', icon: BarChart3, to: '/reports' },
 ];
 

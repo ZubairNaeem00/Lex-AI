@@ -488,6 +488,24 @@ export function listReports() {
   return request('/api/generation/reports');
 }
 
+/* ── Case-law library ─────────────────────────────────────────────────── */
+
+export function getCaseLibraryFilters() {
+  return request('/api/case-library/filters');
+}
+
+export function searchCaseLibrary(filters = {}) {
+  const params = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== '' && value !== null && value !== undefined) params.set(key, value);
+  });
+  return request(`/api/case-library?${params.toString()}`);
+}
+
+export function getLibraryCase(judgmentId) {
+  return request(`/api/case-library/${encodeURIComponent(judgmentId)}`);
+}
+
 /** All templates in the Templates folder, with catalogue labels. */
 export function listTemplates() {
   return request('/api/generation/templates');

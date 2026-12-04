@@ -52,7 +52,6 @@ export default function ChatPage() {
   const [input, setInput] = useState('');
   const [provider, setProviderChoice] = useState(getProvider);
   const [sending, setSending] = useState(false);
-  const [researchSteps, setResearchSteps] = useState([]);
   const [streamedAnswer, setStreamedAnswer] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
   const [chatError, setChatError] = useState(null);
@@ -65,8 +64,6 @@ export default function ChatPage() {
   const [speakingKey, setSpeakingKey] = useState(null);
   const [viewer, setViewer] = useState(null);
   const messagesEndRef = useRef(null);
-  const streamActivityRef = useRef(0);
-  const streamConnectedRef = useRef(false);
   const recognitionRef = useRef(null);
   const micBufferRef = useRef('');
   const sidebarRef = useRef(null);
@@ -189,25 +186,6 @@ export default function ChatPage() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [session, sending, analyzing]);
 
-  useEffect(() => {
-    if (!sending) return undefined;
-    const timer = window.setInterval(() => {
-      if (Date.now() - streamActivityRef.current < 12000) return;
-      const at = Date.now();
-      streamActivityRef.current = at;
-      const message = streamConnectedRef.current
-        ? 'The request is still running; waiting for the model or legal database to report back…'
-        : 'Waiting for the chat server to respond…';
-      setResearchSteps((prev) => {
-        const waiting = { status: 'waiting', message, at };
-        return prev[prev.length - 1]?.status === 'waiting'
-          ? [...prev.slice(0, -1), waiting]
-          : [...prev, waiting];
-      });
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [sending]);
-
   const items = useMemo(() => {
     if (!session) return [];
     const list = [];
@@ -268,26 +246,15 @@ export default function ChatPage() {
     }
     setInput('');
     setSending(true);
-    streamActivityRef.current = Date.now();
-    streamConnectedRef.current = false;
-    setResearchSteps([{ status: 'connecting', message: 'Connecting to legal research services…', at: Date.now() }]);
     setStreamedAnswer('');
     setChatError(null);
     try {
       let res = null;
       await sendChatStream(id, message, provider, (event) => {
-        streamActivityRef.current = Date.now();
-        if (event.event !== 'heartbeat') streamConnectedRef.current = true;
         if (event.event === 'token') setStreamedAnswer((prev) => prev + (event.text || ''));
         else if (event.event === 'replace') setStreamedAnswer(event.text || '');
         else if (event.event === 'result') res = event.data || null;
         else if (event.event === 'error') setChatError(event.message || 'The request failed.');
-        else if (event.event === 'heartbeat') {
-          setResearchSteps((prev) => [...prev, { status: 'waiting', message: event.message, at: Date.now() }]);
-        }
-        else if (event.event === 'status' || event.event === 'found') {
-          setResearchSteps((prev) => [...prev, { ...event, at: Date.now() }]);
-        }
       });
       await getCase(id).then(setSession).catch(() => {});
       sidebarRef.current?.reload();
@@ -299,7 +266,6 @@ export default function ChatPage() {
       setChatError(e.message || 'The request failed. Your case data is intact — please retry.');
     } finally {
       setSending(false);
-      setResearchSteps([]);
       setStreamedAnswer('');
     }
   };
@@ -555,52 +521,14 @@ export default function ChatPage() {
                   <Brain className="w-4 h-4" />
                 </div>
                 <div className="max-w-[85%] min-w-0 rounded-2xl rounded-tl-md border border-green-100 bg-white px-4 py-3 shadow-sm">
-                  {(() => {
-                    const active = researchSteps[researchSteps.length - 1] || { status: 'thinking' };
-                    const liveLabel = active.event === 'found'
-                      ? `Reviewing ${[...(active.sections || []).filter(Boolean), ...(active.citations || []).filter(Boolean)].join(' · ') || 'the matching authorities'}…`
-                      : active.status === 'connecting'
-                        ? 'Connecting to legal research services…'
-                        : active.status === 'searching'
-                          ? `Searching legal sources${active.query ? ` for “${active.query}”` : ''}…`
-                          : active.status === 'reasoning'
-                            ? `Reviewing sources and checking cross-references (step ${active.hop || 2} of 3)…`
-                            : active.status === 'generating'
-                              ? 'Writing an answer grounded in the retrieved sources…'
-                              : active.status === 'waiting'
-                                ? active.message || 'Still waiting for the current research step…'
-                              : active.message || 'Thinking through your question…';
-                    return (
-                      <div className="mb-2 flex items-center gap-2 text-[13px] text-slate-600" aria-live="polite">
-                        <span className="flex gap-1" aria-hidden="true">
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" />
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" style={{ animationDelay: '0.15s' }} />
-                          <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" style={{ animationDelay: '0.3s' }} />
-                        </span>
-                        <span>{liveLabel}</span>
-                      </div>
-                    );
-                  })()}
-                  <details open className="mb-2 text-left">
-                    <summary className="cursor-pointer select-none text-xs font-semibold text-green-800">Research Steps</summary>
-                    <ol className="mt-2 space-y-1.5 border-l border-green-100 pl-3">
-                      {researchSteps.map((step, index) => {
-                        const isFound = step.event === 'found';
-                        const label = isFound
-                          ? `Found ${[...(step.sections || []).filter(Boolean), ...(step.citations || []).filter(Boolean)].join(' · ') || 'matching authorities'}`
-                          : `${step.message || step.status || 'thinking'}${step.query ? `: ${step.query}` : ''}${step.hop ? ` (hop ${step.hop}/3)` : ''}`;
-                        return (
-                          <li key={`${step.at}-${index}`} className="break-words text-[11px] leading-relaxed text-slate-600">
-                            <span className={`mr-1.5 inline-block rounded-full px-1.5 py-0.5 text-[10px] font-medium ${isFound ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
-                              {isFound ? 'found' : step.status || 'thinking'}
-                            </span>
-                            {label}
-                          </li>
-                        );
-                      })}
-                      {!researchSteps.length && <li className="text-[11px] text-slate-500">Reviewing your question…</li>}
-                    </ol>
-                  </details>
+                  <div className="mb-2 flex items-center gap-2 text-[13px] text-slate-600" aria-live="polite">
+                    <span className="flex gap-1" aria-hidden="true">
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" style={{ animationDelay: '0.15s' }} />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-green-500" style={{ animationDelay: '0.3s' }} />
+                    </span>
+                    <span>Thinking...</span>
+                  </div>
                   {streamedAnswer
                     ? <MarkdownAnswer text={streamedAnswer} />
                     : null}

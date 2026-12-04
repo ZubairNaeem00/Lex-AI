@@ -17,6 +17,7 @@ import UploadPage   from './pages/UploadPage';
 import ChatPage     from './pages/ChatPage';
 import ReportsPage  from './pages/ReportsPage';
 import DraftStudioPage from './pages/DraftStudioPage';
+import CaseLibraryPage from './pages/CaseLibraryPage';
 
 /* Informational and account-access pages are public; app pages require sign-in. */
 function RequireAuth({ children }) {
@@ -44,6 +45,7 @@ export default function App() {
           <Route path="/dashboard" element={<DashboardPage />} />
           <Route path="/upload"    element={<UploadPage />} />
           <Route path="/chat"      element={<ChatPage />} />
+          <Route path="/case-library" element={<CaseLibraryPage />} />
           <Route path="/reports"   element={<ReportsPage />} />
           <Route path="/drafts"    element={<DraftStudioPage />} />
         </Route>

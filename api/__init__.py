@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from typing import List
 
-from api import activity, auth, cases, conversations, documents, generation, notifications, users
+from api import activity, auth, case_library, cases, conversations, documents, generation, notifications, users
 from fastapi import APIRouter
 
 ALL_ROUTERS: List[APIRouter] = [
     auth.router,
     users.router,
     cases.router,
+    case_library.router,
     conversations.router,
     documents.router,
     documents.facts_router,
@@ -24,5 +25,5 @@ ALL_ROUTERS: List[APIRouter] = [
     notifications.router,
 ]
 
-__all__ = ["ALL_ROUTERS", "activity", "auth", "cases", "conversations", "documents",
+__all__ = ["ALL_ROUTERS", "activity", "auth", "case_library", "cases", "conversations", "documents",
            "generation", "notifications", "users"]
